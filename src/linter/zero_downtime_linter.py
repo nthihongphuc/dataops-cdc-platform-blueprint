@@ -59,6 +59,22 @@ UNNAMED_ADD_CHECK_RE = re.compile(
     r"^\s*ADD\s+CHECK\s*\(",
     re.IGNORECASE,
 )
+DROP_COLUMN_FALLBACK_RE = re.compile(
+    r'\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)',
+    re.IGNORECASE,
+)
+NOT_NULL_CHECK_EXPR_RE = re.compile(
+    r'^\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+IS\s+NOT\s+NULL\s*$',
+    re.IGNORECASE,
+)
+NOT_IS_NULL_CHECK_EXPR_RE = re.compile(
+    r'^\s*NOT(?:\s+|\s*\(\s*)("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+IS\s+NULL\s*\)?\s*$',
+    re.IGNORECASE,
+)
+CONSTRAINT_NAME_RE = re.compile(
+    r'\bCONSTRAINT\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\b',
+    re.IGNORECASE,
+)
 DDL_COMMAND_PREFIXES = frozenset({"ALTER", "CREATE", "DROP", "TRUNCATE"})
 
 
@@ -365,10 +381,55 @@ def _normalize_ident(raw: str) -> str:
     return cleaned.lower()
 
 
+def _safe_expr_name(expr: exp.Expression | None, fallback: str = "<unknown>") -> str:
+    """Safely extract identifier name from a sqlglot expression across versions."""
+    if expr is None:
+        return fallback
+    name = getattr(expr, "name", None)
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    if hasattr(expr, "sql"):
+        rendered = expr.sql(dialect="postgres").strip()
+        if rendered:
+            return rendered
+    text = str(expr).strip()
+    return text or fallback
+
+
+def _extract_drop_column_names(action: exp.Drop, raw_sql: str) -> list[str]:
+    """Extract dropped column name(s) from exp.Drop across sqlglot 25-30+ AST layouts."""
+    names: list[str] = []
+    candidates: list[object] = []
+    if action.this is not None:
+        candidates.append(action.this)
+    for key in ("tables", "expressions"):
+        value = action.args.get(key)
+        if isinstance(value, list):
+            candidates.extend(value)
+        elif value is not None:
+            candidates.append(value)
+
+    for item in candidates:
+        if isinstance(item, exp.Expression):
+            extracted = _safe_expr_name(item, fallback="")
+            if extracted:
+                names.append(extracted)
+        elif isinstance(item, str) and item.strip():
+            names.append(item.strip())
+
+    if not names:
+        source_sql = action.sql(dialect="postgres") or raw_sql
+        match = DROP_COLUMN_FALLBACK_RE.search(source_sql)
+        if match:
+            names.append(_normalize_ident(match.group(1)))
+
+    return names or ["<unknown>"]
+
+
 def _normalize_table_key(table_ref: exp.Expression | str | None) -> str:
     if isinstance(table_ref, exp.Table):
         schema = _normalize_ident(table_ref.db) if table_ref.db else "public"
-        name = _normalize_ident(table_ref.name)
+        name = _normalize_ident(_safe_expr_name(table_ref, fallback=""))
         return f"{schema}.{name}"
     raw = str(table_ref or "").strip()
     if not raw:
@@ -408,28 +469,103 @@ def _unwrap_parens(expr: exp.Expression | None) -> exp.Expression | None:
     return cur
 
 
+def _strip_outer_parens(text: str) -> str:
+    """Strip redundant balanced outer parentheses from a SQL predicate string."""
+    cur = text.strip()
+    while cur.startswith("(") and cur.endswith(")"):
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(cur):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(cur) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        cur = cur[1:-1].strip()
+    return cur
+
+
+def _is_not_valid(node: exp.Alter, action: exp.Expression | None = None) -> bool:
+    """Check NOT VALID flag on Alter or AddConstraint/Constraint across sqlglot versions."""
+    if bool(node.args.get("not_valid")):
+        return True
+    if action is not None:
+        if bool(action.args.get("not_valid")):
+            return True
+        if any(bool(expr.args.get("not_valid")) for expr in action.find_all(exp.Constraint)):
+            return True
+    return False
+
+
+def _extract_not_null_column_from_check(check: exp.CheckColumnConstraint) -> str | None:
+    """Extract normalized column name from CHECK (col IS NOT NULL) across sqlglot 25-30+ ASTs."""
+    cond = _unwrap_parens(check.this)
+
+    # sqlglot 30.13+: `col IS NOT NULL` parses as Is(this=Column, expression=Null, negate=True)
+    if (
+        isinstance(cond, exp.Is)
+        and bool(cond.args.get("negate"))
+        and isinstance(cond.expression, exp.Null)
+        and isinstance(cond.this, (exp.Column, exp.Identifier))
+    ):
+        col_name = _safe_expr_name(cond.this, fallback="")
+        return _normalize_ident(col_name) if col_name else None
+
+    # sqlglot 25-30.12 (and `NOT (col IS NULL)` across all versions):
+    # Not(this=Is(this=Column, expression=Null, negate=False))
+    if isinstance(cond, exp.Not):
+        inner = _unwrap_parens(cond.this)
+        if (
+            isinstance(inner, exp.Is)
+            and not bool(inner.args.get("negate"))
+            and isinstance(inner.expression, exp.Null)
+            and isinstance(inner.this, (exp.Column, exp.Identifier))
+        ):
+            col_name = _safe_expr_name(inner.this, fallback="")
+            return _normalize_ident(col_name) if col_name else None
+
+    # Regex fallback on rendered CHECK condition for forward compatibility across sqlglot versions
+    inner_sql = check.this.sql(dialect="postgres") if check.this is not None else ""
+    if not inner_sql:
+        raw_check = check.sql(dialect="postgres").strip()
+        inner_sql = re.sub(r"^CHECK\b", "", raw_check, count=1, flags=re.IGNORECASE).strip()
+    inner_sql = _strip_outer_parens(inner_sql)
+    for pattern in (NOT_NULL_CHECK_EXPR_RE, NOT_IS_NULL_CHECK_EXPR_RE):
+        match = pattern.match(inner_sql)
+        if match:
+            return _normalize_ident(match.group(1))
+    return None
+
+
 def _extract_not_null_check_info(node: exp.Alter) -> list[tuple[str | None, str]]:
     """Extract (constraint_name, column_name) pairs from CHECK (col IS NOT NULL) NOT VALID."""
     pairs: list[tuple[str | None, str]] = []
-    if not node.args.get("not_valid"):
-        return pairs
     for action in node.args.get("actions") or []:
         if not isinstance(action, exp.AddConstraint):
             continue
-        constraint_name: str | None = None
-        for c_expr in action.expressions:
-            if isinstance(c_expr, exp.Constraint) and c_expr.this is not None:
-                constraint_name = _normalize_ident(c_expr.this.name)
-        for check in action.find_all(exp.CheckColumnConstraint):
-            cond = _unwrap_parens(check.this)
-            if isinstance(cond, exp.Not):
-                inner = _unwrap_parens(cond.this)
-                if (
-                    isinstance(inner, exp.Is)
-                    and isinstance(inner.expression, exp.Null)
-                    and isinstance(inner.this, exp.Column)
-                ):
-                    pairs.append((constraint_name, _normalize_ident(inner.this.name)))
+        if not _is_not_valid(node, action):
+            continue
+
+        constraints = [c for c in action.expressions if isinstance(c, exp.Constraint)]
+        if constraints:
+            for c_expr in constraints:
+                raw_cname = _safe_expr_name(c_expr.this, fallback="") if c_expr.this is not None else ""
+                constraint_name = _normalize_ident(raw_cname) if raw_cname else None
+                for check in c_expr.find_all(exp.CheckColumnConstraint):
+                    col_name = _extract_not_null_column_from_check(check)
+                    if col_name:
+                        pairs.append((constraint_name, col_name))
+        else:
+            cname_match = CONSTRAINT_NAME_RE.search(action.sql(dialect="postgres"))
+            constraint_name = _normalize_ident(cname_match.group(1)) if cname_match else None
+            for check in action.find_all(exp.CheckColumnConstraint):
+                col_name = _extract_not_null_column_from_check(check)
+                if col_name:
+                    pairs.append((constraint_name, col_name))
     return pairs
 
 
@@ -443,7 +579,6 @@ def _inspect_alter_table_node(
 ) -> None:
     """Inspect a parsed sqlglot Alter(kind='TABLE') AST node."""
     table_key = _normalize_table_key(node.this)
-    is_not_valid = bool(node.args.get("not_valid"))
 
     for constraint_name, col_name in _extract_not_null_check_info(node):
         if constraint_name:
@@ -453,6 +588,7 @@ def _inspect_alter_table_node(
         # ZD002: ALTER COLUMN ... TYPE
         if isinstance(action, exp.AlterColumn) and action.args.get("dtype") is not None:
             if "ZD002" not in chunk.ignored_rules:
+                col_label = _safe_expr_name(action.this)
                 findings.append(
                     LintFinding(
                         rule_id="ZD002",
@@ -460,7 +596,7 @@ def _inspect_alter_table_node(
                         file_path=file_path,
                         line_number=chunk.line_number,
                         message=(
-                            f"ALTER COLUMN '{action.this.name}' TYPE can trigger a full "
+                            f"ALTER COLUMN '{col_label}' TYPE can trigger a full "
                             "table rewrite under ACCESS EXCLUSIVE lock."
                         ),
                         remediation=(
@@ -473,7 +609,8 @@ def _inspect_alter_table_node(
 
         # ZD005: ALTER COLUMN ... SET NOT NULL
         if isinstance(action, exp.AlterColumn) and action.args.get("allow_null") is False:
-            col_name = _normalize_ident(action.this.name)
+            col_label = _safe_expr_name(action.this)
+            col_name = _normalize_ident(col_label)
             if (table_key, col_name) not in validated_not_null_cols and "ZD005" not in chunk.ignored_rules:
                 findings.append(
                     LintFinding(
@@ -482,7 +619,7 @@ def _inspect_alter_table_node(
                         file_path=file_path,
                         line_number=chunk.line_number,
                         message=(
-                            f"ALTER COLUMN '{action.this.name}' SET NOT NULL scans the "
+                            f"ALTER COLUMN '{col_label}' SET NOT NULL scans the "
                             "entire table under ACCESS EXCLUSIVE lock."
                         ),
                         remediation=(
@@ -497,7 +634,7 @@ def _inspect_alter_table_node(
         if isinstance(action, exp.AddConstraint):
             has_check = any(action.find_all(exp.CheckColumnConstraint))
             has_fk = any(action.find_all(exp.ForeignKey))
-            if (has_check or has_fk) and not is_not_valid and "ZD003" not in chunk.ignored_rules:
+            if (has_check or has_fk) and not _is_not_valid(node, action) and "ZD003" not in chunk.ignored_rules:
                 kind_label = "CHECK" if has_check else "FOREIGN KEY"
                 findings.append(
                     LintFinding(
@@ -520,6 +657,7 @@ def _inspect_alter_table_node(
         # ZD004: ALTER TABLE ... DROP COLUMN without approval
         if isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN":
             if "ZD004" not in chunk.ignored_rules:
+                dropped_cols = ", ".join(_extract_drop_column_names(action, chunk.sql))
                 findings.append(
                     LintFinding(
                         rule_id="ZD004",
@@ -527,7 +665,7 @@ def _inspect_alter_table_node(
                         file_path=file_path,
                         line_number=chunk.line_number,
                         message=(
-                            f"DROP COLUMN '{action.this.name}' breaks active queries "
+                            f"DROP COLUMN '{dropped_cols}' breaks active queries "
                             "and CDC consumers without deprecation approval."
                         ),
                         remediation=(

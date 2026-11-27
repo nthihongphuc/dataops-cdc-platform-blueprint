@@ -1,13 +1,18 @@
 # DataOps & Real-Time CDC Platform Blueprint
 
-> Production-grade **Database CI/CD, Real-Time Logical CDC, `dbt-clickhouse` Analytical Engineering, and Declarative YAML Data Contracts** running end-to-end on Docker Compose.
+[![DataOps CI](https://github.com/nthihongphuc/dataops-cdc-platform-blueprint/actions/workflows/dataops-ci.yml/badge.svg)](https://github.com/nthihongphuc/dataops-cdc-platform-blueprint/actions/workflows/dataops-ci.yml)
+[![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)](docker-compose.yml)
+[![Debezium 2.7](https://img.shields.io/badge/Debezium-2.7.3-00A8E8?style=flat-square)](debezium/connectors/pg_retail_connector.json)
+[![Redpanda 24.2](https://img.shields.io/badge/Redpanda-24.2-E24329?style=flat-square)](docker-compose.yml)
+[![ClickHouse 24.8](https://img.shields.io/badge/ClickHouse-24.8-FFCC01?style=flat-square&logo=clickhouse&logoColor=black)](clickhouse/init/01_cdc_pipeline.sql)
+[![dbt-clickhouse 1.8](https://img.shields.io/badge/dbt--clickhouse-1.8.5-FF694B?style=flat-square&logo=dbt&logoColor=white)](dbt_project/dbt_project.yml)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)](./LICENSE)
 
-[![DataOps CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/dataops-ci.yml)
-[![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](docker-compose.yml)
-[![Debezium 2.7](https://img.shields.io/badge/Debezium-2.7.3-00A8E8)](debezium/connectors/pg_retail_connector.json)
-[![Redpanda 24.2](https://img.shields.io/badge/Redpanda-24.2-E24329)](docker-compose.yml)
-[![ClickHouse 24.8](https://img.shields.io/badge/ClickHouse-24.8-FFCC01?logo=clickhouse&logoColor=black)](clickhouse/init/01_cdc_pipeline.sql)
-[![dbt-clickhouse 1.8](https://img.shields.io/badge/dbt--clickhouse-1.8.5-FF694B?logo=dbt&logoColor=white)](dbt_project/dbt_project.yml)
+[Architecture](#architecture-overview) • [Four Pillars](#four-integrated-pillars) • [Verification](#live-verification-evidence-measured-end-to-end-run) • [Quickstart](#quick-start) • [License](#license)
+
+> Production-grade **Database CI/CD, Real-Time Logical CDC, `dbt-clickhouse` Analytical Engineering, and Declarative YAML Data Contracts** running end-to-end on Docker Compose.
 
 ---
 
@@ -217,3 +222,10 @@ dataops-cdc-platform-blueprint/
 ├── scripts/verify_e2e_realtime_cdc.py
 └── tests/{test_zero_downtime_linter,test_data_contracts,test_repo_hygiene}.py
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
+

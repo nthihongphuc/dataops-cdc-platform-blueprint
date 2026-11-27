@@ -231,3 +231,31 @@ def test_zd006_detects_late_or_zero_lock_timeout() -> None:
     """
     assert [f.rule_id for f in lint_sql_text(zero_sql, "zero_timeout.sql")] == ["ZD006"]
 
+
+def test_drop_column_name_extraction_and_not_is_null_variants() -> None:
+    drop_sql = """
+    SET lock_timeout = '3s';
+    ALTER TABLE public.orders DROP COLUMN legacy_ref;
+    """
+    drop_findings = lint_sql_text(drop_sql, "drop_col_name.sql")
+    assert len(drop_findings) == 1
+    assert drop_findings[0].rule_id == "ZD004"
+    assert "'legacy_ref'" in drop_findings[0].message
+
+    not_is_null_sql = """
+    SET lock_timeout = '3s';
+    ALTER TABLE public.orders ADD CONSTRAINT chk_status_nn CHECK (NOT (status IS NULL)) NOT VALID;
+    ALTER TABLE public.orders VALIDATE CONSTRAINT chk_status_nn;
+    ALTER TABLE public.orders ALTER COLUMN status SET NOT NULL;
+    """
+    assert lint_sql_text(not_is_null_sql, "not_is_null_safe.sql") == []
+
+    double_neg_sql = """
+    SET lock_timeout = '3s';
+    ALTER TABLE public.orders ADD CONSTRAINT chk_status_bad CHECK (NOT (status IS NOT NULL)) NOT VALID;
+    ALTER TABLE public.orders VALIDATE CONSTRAINT chk_status_bad;
+    ALTER TABLE public.orders ALTER COLUMN status SET NOT NULL;
+    """
+    assert [f.rule_id for f in lint_sql_text(double_neg_sql, "double_neg_unsafe.sql")] == ["ZD005"]
+
+
