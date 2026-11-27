@@ -10,6 +10,7 @@ production-grade locking safety rules before CI/CD merges:
 - ZD004: DROP TABLE or DROP [COLUMN] without explicit ``-- lint-ignore: ZD004`` approval
 - ZD005: ALTER TABLE ... ALTER COLUMN ... SET NOT NULL without validated CHECK NOT NULL gate
 - ZD006: DDL migration missing active positive ``SET lock_timeout`` guardrail before DDL
+- ZD007: Explicit blocking ``LOCK TABLE`` or ``ALTER TABLE ... ADD COLUMN`` with volatile ``DEFAULT``
 """
 
 from __future__ import annotations
@@ -74,6 +75,45 @@ NOT_IS_NULL_CHECK_EXPR_RE = re.compile(
 CONSTRAINT_NAME_RE = re.compile(
     r'\bCONSTRAINT\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\b',
     re.IGNORECASE,
+)
+LOCK_TABLE_ANY_MODE_RE = re.compile(
+    r"\bIN\s+([A-Z]+(?:\s+[A-Z]+)*)\s+MODE\b",
+    re.IGNORECASE,
+)
+BLOCKING_LOCK_MODES = frozenset(
+    {
+        "ACCESS EXCLUSIVE",
+        "EXCLUSIVE",
+        "SHARE",
+        "SHARE ROW EXCLUSIVE",
+    }
+)
+VOLATILE_DEFAULT_FUNCTIONS = frozenset(
+    {
+        "random",
+        "clock_timestamp",
+        "timeofday",
+        "gen_random_uuid",
+        "uuid_generate_v1",
+        "uuid_generate_v1mc",
+        "uuid_generate_v4",
+        "nextval",
+        "currval",
+        "lastval",
+        "setval",
+        "txid_current",
+        "pg_current_xact_id",
+    }
+)
+SERIAL_COLUMN_TYPES = frozenset(
+    {
+        "SERIAL",
+        "BIGSERIAL",
+        "SMALLSERIAL",
+        "SERIAL2",
+        "SERIAL4",
+        "SERIAL8",
+    }
 )
 DDL_COMMAND_PREFIXES = frozenset({"ALTER", "CREATE", "DROP", "TRUNCATE"})
 
@@ -569,6 +609,50 @@ def _extract_not_null_check_info(node: exp.Alter) -> list[tuple[str | None, str]
     return pairs
 
 
+def _detect_blocking_lock_mode(lock_sql: str) -> str | None:
+    """Return normalized blocking lock mode for LOCK [TABLE] statements, or None if non-blocking."""
+    mode_match = LOCK_TABLE_ANY_MODE_RE.search(lock_sql)
+    if mode_match is None:
+        # PostgreSQL LOCK [TABLE] without an explicit IN ... MODE defaults to ACCESS EXCLUSIVE.
+        return "ACCESS EXCLUSIVE (default)"
+    mode = " ".join(mode_match.group(1).upper().split())
+    if mode in BLOCKING_LOCK_MODES:
+        return mode
+    return None
+
+
+def _detect_volatile_default(action: exp.ColumnDef) -> str | None:
+    """Detect volatile DEFAULT expressions (or SERIAL types) on ALTER TABLE ... ADD COLUMN.
+
+    In PostgreSQL 11+, ADD COLUMN with a constant/immutable/stable DEFAULT is metadata-only
+    (pg_attribute.attmissingval), whereas a volatile DEFAULT forces a full table rewrite
+    under an ACCESS EXCLUSIVE lock.
+    """
+    if action.kind is not None:
+        kind_sql = action.kind.sql(dialect="postgres").strip().upper()
+        if kind_sql in SERIAL_COLUMN_TYPES:
+            return f"{kind_sql} (implicit nextval())"
+
+    for default_constraint in action.find_all(exp.DefaultColumnConstraint):
+        default_expr = default_constraint.this
+        if default_expr is None:
+            continue
+        for sub in default_expr.walk():
+            if isinstance(sub, exp.Rand):
+                return "random()"
+            if isinstance(sub, exp.Uuid):
+                return "gen_random_uuid()"
+            if isinstance(sub, exp.Anonymous):
+                fn_name = _normalize_ident(str(sub.this or ""))
+                if fn_name in VOLATILE_DEFAULT_FUNCTIONS:
+                    return f"{fn_name}()"
+            elif isinstance(sub, exp.Func):
+                fn_name = _normalize_ident(sub.sql_name())
+                if fn_name in VOLATILE_DEFAULT_FUNCTIONS:
+                    return f"{fn_name}()"
+    return None
+
+
 def _inspect_alter_table_node(
     node: exp.Alter,
     chunk: _SqlStatementChunk,
@@ -671,6 +755,30 @@ def _inspect_alter_table_node(
                         remediation=(
                             "Remove application/CDC references first and annotate with "
                             "'-- lint-ignore: ZD004'."
+                        ),
+                        statement_excerpt=_excerpt(chunk.sql),
+                    )
+                )
+
+        # ZD007: ALTER TABLE ... ADD COLUMN ... DEFAULT <volatile_expr>
+        if isinstance(action, exp.ColumnDef):
+            volatile_expr = _detect_volatile_default(action)
+            if volatile_expr is not None and "ZD007" not in chunk.ignored_rules:
+                col_label = _safe_expr_name(action.this)
+                findings.append(
+                    LintFinding(
+                        rule_id="ZD007",
+                        severity="ERROR",
+                        file_path=file_path,
+                        line_number=chunk.line_number,
+                        message=(
+                            f"ADD COLUMN '{col_label}' with volatile DEFAULT '{volatile_expr}' "
+                            "triggers a full table rewrite under ACCESS EXCLUSIVE lock (even in PG 11+)."
+                        ),
+                        remediation=(
+                            "Add the column nullable without a volatile default, then set the default "
+                            "via 'ALTER COLUMN ... SET DEFAULT', backfill in batches, or annotate with "
+                            "'-- lint-ignore: ZD007' if explicitly approved."
                         ),
                         statement_excerpt=_excerpt(chunk.sql),
                     )
@@ -860,7 +968,32 @@ def lint_sql_text(sql_text: str, file_path: str = "<memory>") -> list[LintFindin
                             )
                         )
 
-            # ALTER TABLE rules (ZD002, ZD003, ZD004, ZD005) — parsed AST path
+            # Rule ZD007: Explicit blocking LOCK [TABLE] statements
+            if (
+                (isinstance(node, exp.Command) and str(node.this or "").strip().upper() == "LOCK")
+                or bool(re.match(r"^\s*LOCK\b", chunk.sql, re.IGNORECASE))
+            ):
+                blocking_mode = _detect_blocking_lock_mode(chunk.sql)
+                if blocking_mode is not None and "ZD007" not in chunk.ignored_rules:
+                    findings.append(
+                        LintFinding(
+                            rule_id="ZD007",
+                            severity="ERROR",
+                            file_path=file_path,
+                            line_number=chunk.line_number,
+                            message=(
+                                f"Explicit LOCK TABLE in {blocking_mode} MODE blocks concurrent "
+                                "production traffic and causes lock-queue pileups."
+                            ),
+                            remediation=(
+                                "Remove explicit blocking LOCK TABLE statements (use lock_timeout + "
+                                "non-blocking expand/contract DDL) or annotate with '-- lint-ignore: ZD007'."
+                            ),
+                            statement_excerpt=_excerpt(chunk.sql),
+                        )
+                    )
+
+            # ALTER TABLE rules (ZD002, ZD003, ZD004, ZD005, ZD007) — parsed AST path
             if isinstance(node, exp.Alter) and str(node.args.get("kind") or "").upper() == "TABLE":
                 _inspect_alter_table_node(
                     node,

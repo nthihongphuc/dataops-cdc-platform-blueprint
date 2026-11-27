@@ -259,3 +259,70 @@ def test_drop_column_name_extraction_and_not_is_null_variants() -> None:
     assert [f.rule_id for f in lint_sql_text(double_neg_sql, "double_neg_unsafe.sql")] == ["ZD005"]
 
 
+def test_zd007_detects_explicit_blocking_lock_table_modes() -> None:
+    sql = """
+    SET lock_timeout = '3s';
+    LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE;
+    LOCK TABLE public.orders IN EXCLUSIVE MODE;
+    LOCK TABLE public.orders IN SHARE MODE;
+    LOCK TABLE public.orders IN SHARE ROW EXCLUSIVE MODE;
+    LOCK public.orders;
+    LOCK TABLE public.orders IN ACCESS SHARE MODE;
+    LOCK TABLE public.orders IN ROW EXCLUSIVE MODE;
+    LOCK TABLE public.orders IN SHARE UPDATE EXCLUSIVE MODE;
+    """
+    findings = lint_sql_text(sql, "blocking_locks.sql")
+    assert [f.rule_id for f in findings] == ["ZD007", "ZD007", "ZD007", "ZD007", "ZD007"]
+
+
+def test_zd007_detects_volatile_add_column_defaults() -> None:
+    sql = """
+    SET lock_timeout = '3s';
+    ALTER TABLE public.orders ADD COLUMN rand_score DOUBLE PRECISION DEFAULT random();
+    ALTER TABLE public.orders ADD COLUMN ingested_ts TIMESTAMPTZ DEFAULT clock_timestamp();
+    ALTER TABLE public.orders ADD COLUMN trace_id UUID DEFAULT gen_random_uuid();
+    ALTER TABLE public.orders ADD COLUMN legacy_uuid UUID DEFAULT uuid_generate_v4();
+    ALTER TABLE public.orders ADD COLUMN seq_num BIGINT DEFAULT nextval('public.orders_seq');
+    ALTER TABLE public.orders ADD COLUMN token_hash TEXT DEFAULT md5(random()::text);
+    ALTER TABLE public.orders
+        ADD COLUMN safe_channel VARCHAR(32) DEFAULT 'web',
+        ADD COLUMN ext_uuid UUID DEFAULT public.uuid_generate_v4();
+    """
+    findings = lint_sql_text(sql, "volatile_defaults.sql")
+    assert [f.rule_id for f in findings] == [
+        "ZD007",
+        "ZD007",
+        "ZD007",
+        "ZD007",
+        "ZD007",
+        "ZD007",
+        "ZD007",
+    ]
+
+
+def test_zd007_allows_safe_constant_null_and_stable_defaults() -> None:
+    sql = """
+    SET lock_timeout = '3s';
+    ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS sales_channel VARCHAR(32) DEFAULT 'web';
+    ALTER TABLE public.orders ADD COLUMN promo_code VARCHAR(32) DEFAULT NULL;
+    ALTER TABLE public.orders ADD COLUMN retry_count INTEGER DEFAULT 0;
+    ALTER TABLE public.orders ADD COLUMN literal_hint TEXT DEFAULT 'random()';
+    ALTER TABLE public.orders ADD COLUMN created_marker TIMESTAMPTZ DEFAULT NOW();
+    ALTER TABLE public.orders ADD COLUMN tracking_id UUID;
+    ALTER TABLE public.orders ALTER COLUMN tracking_id SET DEFAULT gen_random_uuid();
+    """
+    assert lint_sql_text(sql, "safe_add_columns.sql") == []
+
+
+def test_zd007_allows_explicit_lint_ignore_override() -> None:
+    sql = """
+    SET lock_timeout = '3s';
+    -- lint-ignore: ZD007
+    LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE;
+    -- lint-ignore: ZD007
+    ALTER TABLE public.orders ADD COLUMN trace_id UUID DEFAULT gen_random_uuid();
+    """
+    assert lint_sql_text(sql, "approved_zd007.sql") == []
+
+
+

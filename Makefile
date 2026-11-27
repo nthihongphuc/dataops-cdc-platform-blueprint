@@ -1,6 +1,6 @@
 COMPOSE := docker compose -p dataops_cdc
 
-.PHONY: up down ps logs lint dbt-build dbt-freshness verify-e2e validate-contracts test
+.PHONY: up down ps logs lint dbt-build dbt-freshness verify-e2e drill-schema-evolution validate-contracts test
 
 up:
 	$(COMPOSE) up -d --build
@@ -28,6 +28,9 @@ validate-contracts:
 
 verify-e2e:
 	python scripts/verify_e2e_realtime_cdc.py
+
+drill-schema-evolution:
+	python scripts/drill_schema_evolution.py
 
 test:
 	python -m pytest -v

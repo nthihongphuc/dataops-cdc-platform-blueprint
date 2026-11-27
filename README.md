@@ -21,7 +21,7 @@
 ```mermaid
 flowchart LR
     subgraph P1["Pillar 1 — DataOps & Database CI/CD"]
-        LINT["AST Zero-Downtime Linter<br/>(sqlglot ZD001-ZD006)"]
+        LINT["AST Zero-Downtime Linter<br/>(sqlglot ZD001-ZD007)"]
         LIQ["Liquibase 4.29<br/>(Versioned SQL + Rollbacks)"]
         GHA["GitHub Actions CI"]
         GHA --> LINT
@@ -70,6 +70,7 @@ flowchart LR
     - `ZD004`: `DROP TABLE` / `DROP COLUMN` without `-- lint-ignore: ZD004` deprecation approval
     - `ZD005`: `ALTER COLUMN ... SET NOT NULL` without safe `CHECK (...) NOT VALID` gate
     - `ZD006`: DDL migration missing `SET lock_timeout` guardrail
+    - `ZD007`: Explicit blocking `LOCK TABLE` (`ACCESS EXCLUSIVE` / `EXCLUSIVE` / `SHARE` / `SHARE ROW EXCLUSIVE`) or `ALTER TABLE ... ADD COLUMN` with volatile `DEFAULT` (`random()`, `clock_timestamp()`, `gen_random_uuid()`, `uuid_generate_v4()`, `nextval(...)`, `SERIAL`) that triggers a full table rewrite even in PostgreSQL 11+ (supports opt-in `-- lint-ignore: ZD007` override)
 - **GitHub Actions CI** ([`.github/workflows/dataops-ci.yml`](.github/workflows/dataops-ci.yml)): Runs the Zero-Downtime Linter, offline YAML Data Contract schema validation, and the full `pytest` suite on every push and PR.
 
 ### Pillar 2 — Real-Time CDC Streaming (`PostgreSQL 16 -> Debezium -> Redpanda -> ClickHouse`)
@@ -78,6 +79,12 @@ flowchart LR
 - **Monotonic Version Ordering in ClickHouse** ([`clickhouse/init/01_cdc_pipeline.sql`](clickhouse/init/01_cdc_pipeline.sql)):
   - Each tracked table (`customers`, `products`, `orders`, `order_items`) has a `Kafka` engine consumer (`kafka_skip_broken_messages=10`, `kafka_flush_interval_ms=500`), a `MaterializedView`, and a `ReplacingMergeTree(_version)` raw CDC table.
   - `_version` uses `bitShiftLeft(toUInt64(1), 62) + coalesce(__source_lsn, __source_ts_ms)` for live WAL events (`c`/`u`/`d`) vs raw LSN for snapshot rows (`r`), guaranteeing live mutations strictly outrank snapshot rows and intra-millisecond WAL sequences stay strictly ordered.
+- **Live Zero-Downtime Schema Evolution Drill** ([`scripts/drill_schema_evolution.py`](scripts/drill_schema_evolution.py)):
+  - Automates production bottom-up `ADD COLUMN` evolution (`sales_channel`) across PostgreSQL 16 → Debezium → Redpanda → ClickHouse → `dbt-clickhouse` with **zero restarts** of PostgreSQL, Redpanda, or Debezium Connect:
+    1. Lints expand DDL against `ZD001`–`ZD007` (proving constant `DEFAULT 'web'` passes while volatile defaults fail `ZD007`).
+    2. Evolves ClickHouse bottom-up first: metadata-only `ALTER TABLE retail_cdc.raw_orders_cdc ADD COLUMN IF NOT EXISTS sales_channel Nullable(String)` (historical parts automatically synthesize `NULL`), followed by recreating `kafka_orders` + `mv_orders_cdc` while preserving consumer group `ch_retail_cdc_orders_v1` (Redpanda retains offsets with zero message loss).
+    3. Executes metadata-only `ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS sales_channel VARCHAR(32) DEFAULT 'web'` on live `pg-oltp` and asserts `pg_replication_slots.active_pid` remains unchanged (Debezium `pgoutput` dynamically ingests the updated relation message without restarting).
+    4. Verifies live LSN-fenced `INSERT` (`mobile_app`) + `UPDATE` (`partner_api`) propagation, historical `NULL` compatibility, `dbt build` (`42/42 PASS`), and clean test-row removal.
 
 ### Pillar 3 — Containerized `dbt-clickhouse` Real-Time Models & Tests
 - Packaged cleanly in [`docker/dbt/Dockerfile`](docker/dbt/Dockerfile) (`python:3.11-slim` + `dbt-core==1.8.8` + `dbt-clickhouse==1.8.5`) with read-only project mount and `/tmp` logs/target paths so host repositories remain completely clean.
@@ -111,6 +118,8 @@ All metrics below were captured directly from a clean cold-boot run of `docker c
 | **`dbt-clickhouse` Build** | `docker compose -p dataops_cdc run --rm dbt build` (2x) | **`Done. PASS=42 WARN=0 ERROR=0 SKIP=0 TOTAL=42`** (`1.11s` / `1.18s`) | PASS |
 | **`dbt` Source Freshness** | `docker compose -p dataops_cdc run --rm dbt source freshness` | **`4/4 sources PASS`** (`0.27s`) | PASS |
 | **Live Data Contracts** | `python -m src.contracts.validator --contract-dir contracts --mode live` | `2/2 contracts PASS` (schema cols + types), `PG orders=9 == CH stg_orders=9`, **GMV `$4100.95 == $4100.95`** (`abs_diff=0.0000`) | PASS |
+| **Live Schema Evolution (Bottom-Up)** | `python scripts/drill_schema_evolution.py` (ZERO restarts) | PG `ADD COLUMN` **`14.6 ms`**, CH sink evolve **`3170.3 ms`**, walsender PID **`126 -> 126` UNCHANGED** | PASS |
+| **Post-Evolution CDC Latency** | `INSERT order_id=9501 (mobile_app)` -> `UPDATE (partner_api)` | **`892.0 ms`** (`INSERT`) / **`541.2 ms`** (`UPDATE`), historical orders **`8/8 NULL`**, `dbt build` **`42/42 PASS`** (`1.09s`) | PASS |
 
 <details>
 <summary>Verified ClickHouse Live Audit & Serving Mart Output</summary>
@@ -174,7 +183,10 @@ python -m src.linter.zero_downtime_linter migrations/changesets/
 # 2. Live INSERT + UPDATE + DELETE CDC drill, dbt build & live Data Contracts parity
 python scripts/verify_e2e_realtime_cdc.py
 
-# 3. Unit & repository hygiene test suite
+# 3. Live Zero-Downtime ADD COLUMN Schema Evolution drill (zero restarts)
+python scripts/drill_schema_evolution.py
+
+# 4. Unit & repository hygiene test suite
 python -m pytest -v
 ```
 
@@ -219,7 +231,9 @@ dataops-cdc-platform-blueprint/
 ├── src/
 │   ├── linter/zero_downtime_linter.py
 │   └── contracts/validator.py
-├── scripts/verify_e2e_realtime_cdc.py
+├── scripts/
+│   ├── verify_e2e_realtime_cdc.py
+│   └── drill_schema_evolution.py
 └── tests/{test_zero_downtime_linter,test_data_contracts,test_repo_hygiene}.py
 ```
 

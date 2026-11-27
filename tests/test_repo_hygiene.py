@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import ipaddress
 import json
 import re
@@ -123,3 +124,14 @@ def test_zero_private_rfc1918_ips_anywhere_in_repo() -> None:
                 if any(addr in net for net in RFC1918_NETWORKS):
                     hits.append(f"{path.relative_to(REPO_ROOT).as_posix()}:{line_no}:{match.group(1)}")
     assert hits == [], f"Private RFC1918 IPv4 addresses detected: {hits}"
+
+
+def test_schema_evolution_drill_script_syntax_and_lf_endings() -> None:
+    drill_path = REPO_ROOT / "scripts" / "drill_schema_evolution.py"
+    assert drill_path.is_file(), "Missing scripts/drill_schema_evolution.py"
+    raw = drill_path.read_bytes()
+    assert b"\r" not in raw, "scripts/drill_schema_evolution.py must use pure LF line endings"
+    tree = ast.parse(raw.decode("utf-8"), filename=str(drill_path))
+    func_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert "main" in func_names, "scripts/drill_schema_evolution.py must define main()"
+
