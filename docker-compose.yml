@@ -1,0 +1,167 @@
+services:
+  pg-oltp:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ${PG_DB:-retail_oltp}
+      POSTGRES_USER: ${PG_ADMIN_USER:-retail_admin}
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:-CHANGE_ME_LOCAL_PG_PWD}
+      PG_CDC_USER: ${PG_CDC_USER:-debezium_cdc}
+      PG_CDC_PASSWORD: ${PG_CDC_PASSWORD:-CHANGE_ME_LOCAL_CDC_PWD}
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+      - "-c"
+      - "max_replication_slots=10"
+      - "-c"
+      - "max_wal_senders=10"
+      - "-c"
+      - "wal_sender_timeout=60s"
+      - "-c"
+      - "log_min_duration_statement=500"
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-25432}:5432"
+    volumes:
+      - pg_oltp_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_ADMIN_USER:-retail_admin} -d ${PG_DB:-retail_oltp}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  liquibase:
+    image: liquibase/liquibase:4.29
+    depends_on:
+      pg-oltp:
+        condition: service_healthy
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:postgresql://pg-oltp:5432/${PG_DB:-retail_oltp}
+      LIQUIBASE_COMMAND_USERNAME: ${PG_ADMIN_USER:-retail_admin}
+      LIQUIBASE_COMMAND_PASSWORD: ${PG_ADMIN_PASSWORD:-CHANGE_ME_LOCAL_PG_PWD}
+      LIQUIBASE_COMMAND_CHANGELOG_FILE: changelog-master.xml
+      LIQUIBASE_SEARCH_PATH: /liquibase/changelog
+    volumes:
+      - ./migrations:/liquibase/changelog:ro
+    command: ["update"]
+    restart: "no"
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.10
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:29092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://127.0.0.1:29092
+      - --pandaproxy-addr
+      - internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr
+      - internal://redpanda:8082,external://127.0.0.1:18082
+      - --schema-registry-addr
+      - internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr
+      - redpanda:33145
+      - --advertise-rpc-addr
+      - redpanda:33145
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --memory
+      - 512M
+      - --default-log-level=warn
+    ports:
+      - "127.0.0.1:${REDPANDA_KAFKA_PORT:-29092}:29092"
+      - "127.0.0.1:${REDPANDA_ADMIN_PORT:-29644}:9644"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+
+  debezium:
+    image: quay.io/debezium/connect:2.7.3.Final
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      pg-oltp:
+        condition: service_healthy
+      liquibase:
+        condition: service_completed_successfully
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: "1"
+      CONFIG_STORAGE_TOPIC: debezium_connect_configs
+      OFFSET_STORAGE_TOPIC: debezium_connect_offsets
+      STATUS_STORAGE_TOPIC: debezium_connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xms256M -Xmx512M"
+    ports:
+      - "127.0.0.1:${DEBEZIUM_PORT:-28083}:8083"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8083/connectors || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-retail_cdc}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-CHANGE_ME_LOCAL_CH_PWD}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-28123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-29000}:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+
+  dbt:
+    build:
+      context: ./docker/dbt
+      dockerfile: Dockerfile
+    profiles:
+      - tools
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_HTTP_PORT_INTERNAL: "8123"
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-CHANGE_ME_LOCAL_CH_PWD}
+      DBT_PROFILES_DIR: /usr/app/dbt
+      DBT_LOG_PATH: /tmp/dbt_logs
+      DBT_TARGET_PATH: /tmp/dbt_target
+    volumes:
+      - ./dbt_project:/usr/app/dbt:ro
+    working_dir: /usr/app/dbt
+
+volumes:
+  pg_oltp_data:
+  redpanda_data:
+  clickhouse_data:

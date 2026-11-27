@@ -1,0 +1,16 @@
+retail_analytics:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      schema: retail_mart
+      host: "{{ env_var('CLICKHOUSE_HOST', 'clickhouse') }}"
+      port: "{{ env_var('CLICKHOUSE_HTTP_PORT_INTERNAL', '8123') | int }}"
+      user: "{{ env_var('CLICKHOUSE_USER', 'analytics') }}"
+      password: "{{ env_var('CLICKHOUSE_PASSWORD', 'CHANGE_ME_LOCAL_CH_PWD') }}"
+      secure: false
+      verify: false
+      connect_timeout: 15
+      send_receive_timeout: 60
+      sync_request_timeout: 5
+      threads: 4

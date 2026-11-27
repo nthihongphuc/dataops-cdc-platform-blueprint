@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""Zero-Downtime PostgreSQL DDL Migration Linter.
+
+Parses PostgreSQL migration files with ``sqlglot`` AST inspection and enforces
+production-grade locking safety rules before CI/CD merges:
+
+- ZD001: CREATE INDEX / CREATE UNIQUE INDEX or DROP INDEX without CONCURRENTLY
+- ZD002: ALTER TABLE ... ALTER COLUMN ... TYPE (full table rewrite under ACCESS EXCLUSIVE)
+- ZD003: ALTER TABLE ... ADD [CONSTRAINT ...] CHECK/FOREIGN KEY without NOT VALID
+- ZD004: DROP TABLE or DROP [COLUMN] without explicit ``-- lint-ignore: ZD004`` approval
+- ZD005: ALTER TABLE ... ALTER COLUMN ... SET NOT NULL without validated CHECK NOT NULL gate
+- ZD006: DDL migration missing active positive ``SET lock_timeout`` guardrail before DDL
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Sequence
+
+import sqlglot
+from sqlglot import exp
+
+# Silence noisy sqlglot warnings for Postgres extensions (REPLICA IDENTITY, PUBLICATION, etc.)
+logging.getLogger("sqlglot").setLevel(logging.ERROR)
+
+LINT_IGNORE_RE = re.compile(
+    r"--\s*lint-ignore\s*:\s*([A-Za-z0-9_,\s]+)",
+    re.IGNORECASE,
+)
+SET_LOCK_TIMEOUT_RE = re.compile(
+    r"^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?lock_timeout\s*(?:=|TO)\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+RESET_LOCK_TIMEOUT_RE = re.compile(
+    r"^\s*RESET\s+(?:lock_timeout|ALL)\b",
+    re.IGNORECASE,
+)
+ZERO_TIMEOUT_VALUE_RE = re.compile(
+    r"^(?:0+(?:\.0+)?\s*(?:us|ms|s|min|h|d)?|default)$",
+    re.IGNORECASE,
+)
+ALTER_TABLE_HEADER_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
+    r'((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)'
+    r"\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+VALIDATE_CONSTRAINT_RE = re.compile(
+    r'^\s*VALIDATE\s+CONSTRAINT\s+("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s*$',
+    re.IGNORECASE,
+)
+UNNAMED_ADD_CHECK_RE = re.compile(
+    r"^\s*ADD\s+CHECK\s*\(",
+    re.IGNORECASE,
+)
+DDL_COMMAND_PREFIXES = frozenset({"ALTER", "CREATE", "DROP", "TRUNCATE"})
+
+
+@dataclass(frozen=True)
+class LintFinding:
+    """Single zero-downtime migration violation."""
+
+    rule_id: str
+    severity: str
+    file_path: str
+    line_number: int
+    message: str
+    remediation: str
+    statement_excerpt: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass
+class LintReport:
+    """Aggregated lint outcome across one or more SQL files."""
+
+    files_checked: int = 0
+    statements_checked: int = 0
+    findings: list[LintFinding] = field(default_factory=list)
+
+    @property
+    def passed(self) -> bool:
+        return len(self.findings) == 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "passed": self.passed,
+            "files_checked": self.files_checked,
+            "statements_checked": self.statements_checked,
+            "finding_count": len(self.findings),
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+
+@dataclass(frozen=True)
+class _SqlStatementChunk:
+    """Single SQL statement with start line number and associated ignore directives."""
+
+    sql: str
+    line_number: int
+    ignored_rules: frozenset[str]
+
+
+def _extract_ignore_rules(comment_text: str) -> set[str]:
+    """Extract uppercase rule IDs from '-- lint-ignore: ZD004, ZD005' directives."""
+    rules: set[str] = set()
+    for match in LINT_IGNORE_RE.finditer(comment_text):
+        raw_list = match.group(1)
+        for token in re.split(r"[\s,]+", raw_list.strip()):
+            cleaned = token.strip().upper()
+            if cleaned.startswith("ZD") and len(cleaned) >= 5:
+                rules.add(cleaned)
+    return rules
+
+
+def _split_sql_statements(sql_text: str) -> list[_SqlStatementChunk]:
+    """Split PostgreSQL script into statements while tracking line numbers and comments."""
+    chunks: list[_SqlStatementChunk] = []
+    n = len(sql_text)
+    i = 0
+    line = 1
+
+    buf: list[str] = []
+    stmt_start_line: int | None = None
+    pending_ignores: set[str] = set()
+    stmt_ignores: set[str] = set()
+    in_single_quote = False
+    in_double_quote = False
+    block_comment_depth = 0
+    dollar_tag: str | None = None
+
+    def flush_statement() -> None:
+        nonlocal buf, stmt_start_line, stmt_ignores, pending_ignores
+        raw_sql = "".join(buf).strip()
+        if raw_sql:
+            chunks.append(
+                _SqlStatementChunk(
+                    sql=raw_sql,
+                    line_number=stmt_start_line or 1,
+                    ignored_rules=frozenset(stmt_ignores | pending_ignores),
+                )
+            )
+        buf = []
+        stmt_start_line = None
+        stmt_ignores = set()
+        pending_ignores = set()
+
+    while i < n:
+        ch = sql_text[i]
+        nxt = sql_text[i + 1] if i + 1 < n else ""
+
+        if block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_comment_depth += 1
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                block_comment_depth -= 1
+                if block_comment_depth == 0 and stmt_start_line is not None:
+                    buf.append(" ")
+                i += 2
+                continue
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+
+        if dollar_tag is not None:
+            if sql_text.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            buf.append(ch)
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+
+        if in_single_quote:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single_quote = False
+            elif ch == "\n":
+                line += 1
+            i += 1
+            continue
+
+        if in_double_quote:
+            buf.append(ch)
+            if ch == '"' and nxt == '"':
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double_quote = False
+            elif ch == "\n":
+                line += 1
+            i += 1
+            continue
+
+        # Line comment: strip from statement SQL but inspect for lint-ignore directives
+        if ch == "-" and nxt == "-":
+            end = sql_text.find("\n", i)
+            if end == -1:
+                comment_line = sql_text[i:]
+                i = n
+            else:
+                comment_line = sql_text[i:end]
+                i = end + 1
+                line += 1
+            found_rules = _extract_ignore_rules(comment_line)
+            if stmt_start_line is None:
+                pending_ignores.update(found_rules)
+            else:
+                stmt_ignores.update(found_rules)
+                buf.append("\n")
+            continue
+
+        # Block comment (PostgreSQL supports nested /* ... */ comments)
+        if ch == "/" and nxt == "*":
+            block_comment_depth = 1
+            if stmt_start_line is not None:
+                buf.append(" ")
+            i += 2
+            continue
+
+        # Quoted strings / identifiers
+        if ch == "'":
+            if stmt_start_line is None:
+                stmt_start_line = line
+            in_single_quote = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            if stmt_start_line is None:
+                stmt_start_line = line
+            in_double_quote = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Dollar-quoted string ($tag$...$tag$ or $$...$$)
+        if ch == "$":
+            tag_match = re.match(r"\$[A-Za-z0-9_]*\$", sql_text[i:])
+            if tag_match:
+                if stmt_start_line is None:
+                    stmt_start_line = line
+                dollar_tag = tag_match.group(0)
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                continue
+
+        # Statement terminator
+        if ch == ";":
+            flush_statement()
+            i += 1
+            continue
+
+        if ch == "\n":
+            line += 1
+            if stmt_start_line is not None:
+                buf.append(ch)
+            i += 1
+            continue
+
+        if not ch.isspace() and stmt_start_line is None:
+            stmt_start_line = line
+        if stmt_start_line is not None:
+            buf.append(ch)
+        i += 1
+
+    flush_statement()
+    return chunks
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Split SQL clause list on top-level commas outside parens and quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buf.append(ch)
+            if ch == '"' and nxt == '"':
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _excerpt(sql: str, max_len: int = 110) -> str:
+    compact = " ".join(sql.split())
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 3] + "..."
+
+
+def _normalize_ident(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1].replace('""', '"')
+    return cleaned.lower()
+
+
+def _normalize_table_key(table_ref: exp.Expression | str | None) -> str:
+    if isinstance(table_ref, exp.Table):
+        schema = _normalize_ident(table_ref.db) if table_ref.db else "public"
+        name = _normalize_ident(table_ref.name)
+        return f"{schema}.{name}"
+    raw = str(table_ref or "").strip()
+    if not raw:
+        return ""
+    if "." in raw:
+        schema_part, table_part = raw.split(".", 1)
+        return f"{_normalize_ident(schema_part)}.{_normalize_ident(table_part)}"
+    return f"public.{_normalize_ident(raw)}"
+
+
+def _inspect_lock_timeout_stmt(raw_sql: str) -> tuple[bool, bool]:
+    """Return (is_lock_timeout_stmt, is_active_positive_guardrail)."""
+    if RESET_LOCK_TIMEOUT_RE.match(raw_sql):
+        return True, False
+    match = SET_LOCK_TIMEOUT_RE.match(raw_sql)
+    if not match:
+        return False, False
+    val = match.group(1).strip().strip("'").strip('"').strip()
+    if not val or ZERO_TIMEOUT_VALUE_RE.match(val):
+        return True, False
+    return True, True
+
+
+def _is_ddl_node(node: exp.Expression) -> bool:
+    if isinstance(node, (exp.Create, exp.Alter, exp.Drop)):
+        return True
+    if isinstance(node, exp.Command):
+        cmd_word = str(node.this or "").strip().upper()
+        return cmd_word in DDL_COMMAND_PREFIXES
+    return False
+
+
+def _unwrap_parens(expr: exp.Expression | None) -> exp.Expression | None:
+    cur = expr
+    while isinstance(cur, exp.Paren):
+        cur = cur.this
+    return cur
+
+
+def _extract_not_null_check_info(node: exp.Alter) -> list[tuple[str | None, str]]:
+    """Extract (constraint_name, column_name) pairs from CHECK (col IS NOT NULL) NOT VALID."""
+    pairs: list[tuple[str | None, str]] = []
+    if not node.args.get("not_valid"):
+        return pairs
+    for action in node.args.get("actions") or []:
+        if not isinstance(action, exp.AddConstraint):
+            continue
+        constraint_name: str | None = None
+        for c_expr in action.expressions:
+            if isinstance(c_expr, exp.Constraint) and c_expr.this is not None:
+                constraint_name = _normalize_ident(c_expr.this.name)
+        for check in action.find_all(exp.CheckColumnConstraint):
+            cond = _unwrap_parens(check.this)
+            if isinstance(cond, exp.Not):
+                inner = _unwrap_parens(cond.this)
+                if (
+                    isinstance(inner, exp.Is)
+                    and isinstance(inner.expression, exp.Null)
+                    and isinstance(inner.this, exp.Column)
+                ):
+                    pairs.append((constraint_name, _normalize_ident(inner.this.name)))
+    return pairs
+
+
+def _inspect_alter_table_node(
+    node: exp.Alter,
+    chunk: _SqlStatementChunk,
+    file_path: str,
+    pending_not_null_checks: dict[tuple[str, str], set[str]],
+    validated_not_null_cols: set[tuple[str, str]],
+    findings: list[LintFinding],
+) -> None:
+    """Inspect a parsed sqlglot Alter(kind='TABLE') AST node."""
+    table_key = _normalize_table_key(node.this)
+    is_not_valid = bool(node.args.get("not_valid"))
+
+    for constraint_name, col_name in _extract_not_null_check_info(node):
+        if constraint_name:
+            pending_not_null_checks.setdefault((table_key, constraint_name), set()).add(col_name)
+
+    for action in node.args.get("actions") or []:
+        # ZD002: ALTER COLUMN ... TYPE
+        if isinstance(action, exp.AlterColumn) and action.args.get("dtype") is not None:
+            if "ZD002" not in chunk.ignored_rules:
+                findings.append(
+                    LintFinding(
+                        rule_id="ZD002",
+                        severity="ERROR",
+                        file_path=file_path,
+                        line_number=chunk.line_number,
+                        message=(
+                            f"ALTER COLUMN '{action.this.name}' TYPE can trigger a full "
+                            "table rewrite under ACCESS EXCLUSIVE lock."
+                        ),
+                        remediation=(
+                            "Use expand-and-contract: add a new column, dual-write/backfill, "
+                            "cut over reads, then deprecate the old column."
+                        ),
+                        statement_excerpt=_excerpt(chunk.sql),
+                    )
+                )
+
+        # ZD005: ALTER COLUMN ... SET NOT NULL
+        if isinstance(action, exp.AlterColumn) and action.args.get("allow_null") is False:
+            col_name = _normalize_ident(action.this.name)
+            if (table_key, col_name) not in validated_not_null_cols and "ZD005" not in chunk.ignored_rules:
+                findings.append(
+                    LintFinding(
+                        rule_id="ZD005",
+                        severity="ERROR",
+                        file_path=file_path,
+                        line_number=chunk.line_number,
+                        message=(
+                            f"ALTER COLUMN '{action.this.name}' SET NOT NULL scans the "
+                            "entire table under ACCESS EXCLUSIVE lock."
+                        ),
+                        remediation=(
+                            "First add 'CHECK (<col> IS NOT NULL) NOT VALID', run "
+                            "'VALIDATE CONSTRAINT', then SET NOT NULL (PG 12+)."
+                        ),
+                        statement_excerpt=_excerpt(chunk.sql),
+                    )
+                )
+
+        # ZD003: ADD [CONSTRAINT ...] CHECK / FOREIGN KEY without NOT VALID
+        if isinstance(action, exp.AddConstraint):
+            has_check = any(action.find_all(exp.CheckColumnConstraint))
+            has_fk = any(action.find_all(exp.ForeignKey))
+            if (has_check or has_fk) and not is_not_valid and "ZD003" not in chunk.ignored_rules:
+                kind_label = "CHECK" if has_check else "FOREIGN KEY"
+                findings.append(
+                    LintFinding(
+                        rule_id="ZD003",
+                        severity="ERROR",
+                        file_path=file_path,
+                        line_number=chunk.line_number,
+                        message=(
+                            f"ADD CONSTRAINT ({kind_label}) without NOT VALID performs "
+                            "a blocking full-table validation scan."
+                        ),
+                        remediation=(
+                            "Append 'NOT VALID' to ADD CONSTRAINT, followed by a separate "
+                            "'ALTER TABLE ... VALIDATE CONSTRAINT ...' statement."
+                        ),
+                        statement_excerpt=_excerpt(chunk.sql),
+                    )
+                )
+
+        # ZD004: ALTER TABLE ... DROP COLUMN without approval
+        if isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN":
+            if "ZD004" not in chunk.ignored_rules:
+                findings.append(
+                    LintFinding(
+                        rule_id="ZD004",
+                        severity="ERROR",
+                        file_path=file_path,
+                        line_number=chunk.line_number,
+                        message=(
+                            f"DROP COLUMN '{action.this.name}' breaks active queries "
+                            "and CDC consumers without deprecation approval."
+                        ),
+                        remediation=(
+                            "Remove application/CDC references first and annotate with "
+                            "'-- lint-ignore: ZD004'."
+                        ),
+                        statement_excerpt=_excerpt(chunk.sql),
+                    )
+                )
+
+        # PostgreSQL shorthand: ALTER TABLE tbl DROP [IF EXISTS] col_name (without COLUMN keyword)
+        if isinstance(action, exp.Command) and str(action.this or "").strip().upper() == "DROP":
+            drop_expr = str(action.expression or "").strip()
+            if drop_expr and not re.match(r"^CONSTRAINT\b", drop_expr, re.IGNORECASE):
+                col_token = re.sub(r"^IF\s+EXISTS\s+", "", drop_expr, flags=re.IGNORECASE).split()[0]
+                if "ZD004" not in chunk.ignored_rules:
+                    findings.append(
+                        LintFinding(
+                            rule_id="ZD004",
+                            severity="ERROR",
+                            file_path=file_path,
+                            line_number=chunk.line_number,
+                            message=(
+                                f"DROP COLUMN '{col_token}' breaks active queries "
+                                "and CDC consumers without deprecation approval."
+                            ),
+                            remediation=(
+                                "Remove application/CDC references first and annotate with "
+                                "'-- lint-ignore: ZD004'."
+                            ),
+                            statement_excerpt=_excerpt(chunk.sql),
+                        )
+                    )
+
+
+def _inspect_alter_table_command_fallback(
+    chunk: _SqlStatementChunk,
+    file_path: str,
+    pending_not_null_checks: dict[tuple[str, str], set[str]],
+    validated_not_null_cols: set[tuple[str, str]],
+    findings: list[LintFinding],
+) -> None:
+    """Decompose multi-action or PG-specific ALTER TABLE statements into AST-parsed clauses."""
+    header_match = ALTER_TABLE_HEADER_RE.match(chunk.sql)
+    if not header_match:
+        return
+    raw_table = header_match.group(1).strip()
+    actions_body = header_match.group(2).strip()
+    table_key = _normalize_table_key(raw_table)
+
+    for clause in _split_top_level_commas(actions_body):
+        # Safe non-blocking VALIDATE CONSTRAINT promotes pending CHECK (col IS NOT NULL) gates
+        val_match = VALIDATE_CONSTRAINT_RE.match(clause)
+        if val_match:
+            constraint_name = _normalize_ident(val_match.group(1))
+            guarded_cols = pending_not_null_checks.pop((table_key, constraint_name), set())
+            for col in guarded_cols:
+                validated_not_null_cols.add((table_key, col))
+            continue
+
+        # Normalize unnamed 'ADD CHECK (...)' so sqlglot builds full AddConstraint AST
+        normalized_clause = UNNAMED_ADD_CHECK_RE.sub(
+            "ADD CONSTRAINT __unnamed_check CHECK (",
+            clause,
+            count=1,
+        )
+        synthetic_sql = f"ALTER TABLE {raw_table} {normalized_clause}"
+        try:
+            sub_nodes = sqlglot.parse(synthetic_sql, read="postgres")
+        except sqlglot.errors.ParseError:
+            continue
+
+        for sub_node in sub_nodes:
+            if isinstance(sub_node, exp.Alter) and str(sub_node.args.get("kind") or "").upper() == "TABLE":
+                _inspect_alter_table_node(
+                    sub_node,
+                    chunk,
+                    file_path,
+                    pending_not_null_checks,
+                    validated_not_null_cols,
+                    findings,
+                )
+
+
+def lint_sql_text(sql_text: str, file_path: str = "<memory>") -> list[LintFinding]:
+    """Lint a single PostgreSQL migration script and return all violations."""
+    findings: list[LintFinding] = []
+    chunks = _split_sql_statements(sql_text)
+
+    lock_timeout_active = False
+    first_unprotected_ddl: tuple[int, str, frozenset[str]] | None = None
+    pending_not_null_checks: dict[tuple[str, str], set[str]] = {}
+    validated_not_null_cols: set[tuple[str, str]] = set()
+
+    for chunk in chunks:
+        is_lt_stmt, is_lt_safe = _inspect_lock_timeout_stmt(chunk.sql)
+        if is_lt_stmt:
+            lock_timeout_active = is_lt_safe
+            continue
+
+        try:
+            parsed_nodes = sqlglot.parse(chunk.sql, read="postgres")
+        except sqlglot.errors.ParseError:
+            parts = chunk.sql.split(None, 1)
+            parsed_nodes = [
+                exp.Command(
+                    this=parts[0].upper(),
+                    expression=parts[1] if len(parts) > 1 else "",
+                )
+            ]
+
+        for node in parsed_nodes:
+            if node is None:
+                continue
+
+            if _is_ddl_node(node) and not lock_timeout_active and first_unprotected_ddl is None:
+                first_unprotected_ddl = (chunk.line_number, chunk.sql, chunk.ignored_rules)
+
+            # Rule ZD001: CREATE [UNIQUE] INDEX / DROP INDEX without CONCURRENTLY
+            if isinstance(node, exp.Create) and str(node.args.get("kind") or "").upper() == "INDEX":
+                if not node.args.get("concurrently") and "ZD001" not in chunk.ignored_rules:
+                    idx_label = "CREATE UNIQUE INDEX" if node.args.get("unique") else "CREATE INDEX"
+                    findings.append(
+                        LintFinding(
+                            rule_id="ZD001",
+                            severity="ERROR",
+                            file_path=file_path,
+                            line_number=chunk.line_number,
+                            message=f"{idx_label} without CONCURRENTLY blocks concurrent writes.",
+                            remediation="Use 'CREATE [UNIQUE] INDEX CONCURRENTLY' with Liquibase runInTransaction:false.",
+                            statement_excerpt=_excerpt(chunk.sql),
+                        )
+                    )
+
+            if isinstance(node, exp.Drop) and str(node.args.get("kind") or "").upper() == "INDEX":
+                if not node.args.get("concurrently") and "ZD001" not in chunk.ignored_rules:
+                    findings.append(
+                        LintFinding(
+                            rule_id="ZD001",
+                            severity="ERROR",
+                            file_path=file_path,
+                            line_number=chunk.line_number,
+                            message="DROP INDEX without CONCURRENTLY acquires ACCESS EXCLUSIVE lock.",
+                            remediation="Use 'DROP INDEX CONCURRENTLY' with Liquibase runInTransaction:false.",
+                            statement_excerpt=_excerpt(chunk.sql),
+                        )
+                    )
+
+            # Rule ZD004: DROP TABLE without deprecation approval
+            if isinstance(node, exp.Drop) and str(node.args.get("kind") or "").upper() == "TABLE":
+                if "ZD004" not in chunk.ignored_rules:
+                    findings.append(
+                        LintFinding(
+                            rule_id="ZD004",
+                            severity="ERROR",
+                            file_path=file_path,
+                            line_number=chunk.line_number,
+                            message="DROP TABLE requires explicit deprecation approval.",
+                            remediation="Confirm zero active readers/CDC consumers and annotate with '-- lint-ignore: ZD004'.",
+                            statement_excerpt=_excerpt(chunk.sql),
+                        )
+                    )
+
+            # Command fallback for multi-target DROP INDEX / DROP TABLE (e.g. DROP INDEX a, b;)
+            if isinstance(node, exp.Command) and str(node.this or "").strip().upper() == "DROP":
+                drop_body = str(node.expression or "").strip()
+                if re.match(r"^INDEX\b", drop_body, re.IGNORECASE):
+                    if not re.match(r"^INDEX\s+CONCURRENTLY\b", drop_body, re.IGNORECASE):
+                        if "ZD001" not in chunk.ignored_rules:
+                            findings.append(
+                                LintFinding(
+                                    rule_id="ZD001",
+                                    severity="ERROR",
+                                    file_path=file_path,
+                                    line_number=chunk.line_number,
+                                    message="DROP INDEX without CONCURRENTLY acquires ACCESS EXCLUSIVE lock.",
+                                    remediation="Use 'DROP INDEX CONCURRENTLY' with Liquibase runInTransaction:false.",
+                                    statement_excerpt=_excerpt(chunk.sql),
+                                )
+                            )
+                elif re.match(r"^TABLE\b", drop_body, re.IGNORECASE):
+                    if "ZD004" not in chunk.ignored_rules:
+                        findings.append(
+                            LintFinding(
+                                rule_id="ZD004",
+                                severity="ERROR",
+                                file_path=file_path,
+                                line_number=chunk.line_number,
+                                message="DROP TABLE requires explicit deprecation approval.",
+                                remediation="Confirm zero active readers/CDC consumers and annotate with '-- lint-ignore: ZD004'.",
+                                statement_excerpt=_excerpt(chunk.sql),
+                            )
+                        )
+
+            # ALTER TABLE rules (ZD002, ZD003, ZD004, ZD005) — parsed AST path
+            if isinstance(node, exp.Alter) and str(node.args.get("kind") or "").upper() == "TABLE":
+                _inspect_alter_table_node(
+                    node,
+                    chunk,
+                    file_path,
+                    pending_not_null_checks,
+                    validated_not_null_cols,
+                    findings,
+                )
+
+            # ALTER TABLE fallback path (multi-action ALTER TABLE, VALIDATE CONSTRAINT, unnamed ADD CHECK)
+            if isinstance(node, exp.Command) and str(node.this or "").strip().upper() == "ALTER":
+                _inspect_alter_table_command_fallback(
+                    chunk,
+                    file_path,
+                    pending_not_null_checks,
+                    validated_not_null_cols,
+                    findings,
+                )
+
+    # Rule ZD006: DDL migration missing active positive SET lock_timeout guardrail
+    if first_unprotected_ddl is not None:
+        ddl_line, ddl_sql, ddl_ignores = first_unprotected_ddl
+        if "ZD006" not in ddl_ignores:
+            findings.append(
+                LintFinding(
+                    rule_id="ZD006",
+                    severity="ERROR",
+                    file_path=file_path,
+                    line_number=ddl_line,
+                    message="DDL migration is missing a positive 'SET lock_timeout' guardrail before DDL.",
+                    remediation="Add \"SET lock_timeout = '3s';\" before executing DDL statements.",
+                    statement_excerpt=_excerpt(ddl_sql),
+                )
+            )
+
+    return findings
+
+
+def _discover_sql_files(paths: Sequence[Path]) -> list[Path]:
+    discovered: list[Path] = []
+    for raw_path in paths:
+        if not raw_path.exists():
+            raise FileNotFoundError(f"Path not found: {raw_path}")
+        if raw_path.is_file():
+            discovered.append(raw_path)
+        else:
+            discovered.extend(sorted(raw_path.rglob("*.sql")))
+    return discovered
+
+
+def lint_paths(paths: Sequence[Path]) -> LintReport:
+    """Lint one or more SQL files or directories recursively."""
+    sql_files = _discover_sql_files(paths)
+    report = LintReport()
+    for sql_file in sql_files:
+        text = sql_file.read_text(encoding="utf-8")
+        chunks = _split_sql_statements(text)
+        report.files_checked += 1
+        report.statements_checked += len(chunks)
+        report.findings.extend(lint_sql_text(text, file_path=sql_file.as_posix()))
+    return report
+
+
+def format_text_report(report: LintReport) -> str:
+    lines = [
+        "Zero-Downtime PostgreSQL DDL Linter",
+        f"Files checked: {report.files_checked} | Statements: {report.statements_checked} | Findings: {len(report.findings)}",
+    ]
+    if report.passed:
+        lines.append("STATUS: PASS (0 locking safety violations detected)")
+        return "\n".join(lines)
+
+    lines.append("STATUS: FAIL (unsafe DDL detected — fix violations before merge)")
+    lines.append("-" * 78)
+    for idx, finding in enumerate(report.findings, start=1):
+        lines.append(
+            f"[{idx}] {finding.rule_id} ({finding.severity}) -> {finding.file_path}:{finding.line_number}"
+        )
+        lines.append(f"    Issue      : {finding.message}")
+        lines.append(f"    Remediation: {finding.remediation}")
+        if finding.statement_excerpt:
+            lines.append(f"    Statement  : {finding.statement_excerpt}")
+    return "\n".join(lines)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zero_downtime_linter",
+        description="AST-based PostgreSQL zero-downtime DDL migration linter.",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="SQL migration files or directories to lint.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        report = lint_paths(args.paths)
+    except OSError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_text_report(report))
+
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,65 @@
+contract_id: retail.customers.v1
+version: "1.0.0"
+owner: data-platform-dbre
+domain: retail-commerce
+description: "Real-time CDC & analytical serving contract between PostgreSQL OLTP public.customers and ClickHouse retail_mart.stg_customers."
+
+source:
+  engine: postgresql
+  schema: public
+  table: customers
+
+target:
+  engine: clickhouse
+  database: retail_mart
+  table: stg_customers
+  raw_cdc_table: retail_cdc.raw_customers_cdc
+
+sla:
+  freshness_column: last_ingested_at
+  max_freshness_seconds: 3600
+
+schema:
+  primary_key:
+    - customer_id
+  columns:
+    - name: customer_id
+      expected_type: Int64
+      nullable: false
+      unique: true
+      max_null_rate: 0.0
+    - name: customer_code
+      expected_type: String
+      nullable: false
+      unique: true
+      max_null_rate: 0.0
+    - name: full_name
+      expected_type: String
+      nullable: false
+      max_null_rate: 0.0
+    - name: email
+      expected_type: String
+      nullable: false
+      unique: true
+      max_null_rate: 0.0
+    - name: segment
+      expected_type: String
+      nullable: false
+      max_null_rate: 0.0
+      allowed_values:
+        - ENTERPRISE
+        - GROWTH
+        - STANDARD
+    - name: country_code
+      expected_type: String
+      nullable: false
+      max_null_rate: 0.0
+    - name: last_ingested_at
+      expected_type: DateTime64
+      nullable: false
+      max_null_rate: 0.0
+
+reconciliation:
+  enabled: true
+  max_row_count_diff: 0
+  metric_checks: []

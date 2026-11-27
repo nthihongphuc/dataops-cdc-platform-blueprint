@@ -1,0 +1,33 @@
+{
+  "name": "retail-pg-cdc-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "pg-oltp",
+    "database.port": "5432",
+    "database.user": "${PG_CDC_USER}",
+    "database.password": "${PG_CDC_PASSWORD}",
+    "database.dbname": "${PG_DB}",
+    "topic.prefix": "retail_cdc",
+    "plugin.name": "pgoutput",
+    "slot.name": "retail_cdc_slot",
+    "publication.name": "retail_cdc_pub",
+    "publication.autocreate.mode": "disabled",
+    "schema.include.list": "public",
+    "table.include.list": "public.customers,public.products,public.orders,public.order_items",
+    "snapshot.mode": "initial",
+    "decimal.handling.mode": "string",
+    "time.precision.mode": "adaptive_time_microseconds",
+    "tombstones.on.delete": "false",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false",
+    "transforms": "unwrap",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.drop.tombstones": "true",
+    "transforms.unwrap.delete.handling.mode": "rewrite",
+    "transforms.unwrap.add.fields": "op,source.ts_ms,source.lsn",
+    "transforms.unwrap.add.fields.prefix": "__"
+  }
+}

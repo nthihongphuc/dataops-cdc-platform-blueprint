@@ -1,0 +1,75 @@
+contract_id: retail.orders.v1
+version: "1.0.0"
+owner: data-platform-dbre
+domain: retail-commerce
+description: "Real-time CDC & analytical serving contract between PostgreSQL OLTP public.orders and ClickHouse retail_mart.stg_orders."
+
+source:
+  engine: postgresql
+  schema: public
+  table: orders
+
+target:
+  engine: clickhouse
+  database: retail_mart
+  table: stg_orders
+  raw_cdc_table: retail_cdc.raw_orders_cdc
+
+sla:
+  freshness_column: last_ingested_at
+  max_freshness_seconds: 3600
+
+schema:
+  primary_key:
+    - order_id
+  columns:
+    - name: order_id
+      expected_type: Int64
+      nullable: false
+      unique: true
+      max_null_rate: 0.0
+    - name: customer_id
+      expected_type: Int64
+      nullable: false
+      max_null_rate: 0.0
+    - name: status
+      expected_type: String
+      nullable: false
+      max_null_rate: 0.0
+      allowed_values:
+        - PENDING
+        - PAID
+        - SHIPPED
+        - DELIVERED
+        - CANCELLED
+    - name: currency
+      expected_type: String
+      nullable: false
+      max_null_rate: 0.0
+      allowed_values:
+        - USD
+        - EUR
+        - GBP
+    - name: total_amount
+      expected_type: Decimal
+      nullable: false
+      max_null_rate: 0.0
+    - name: order_ts
+      expected_type: DateTime64
+      nullable: false
+      max_null_rate: 0.0
+    - name: last_ingested_at
+      expected_type: DateTime64
+      nullable: false
+      max_null_rate: 0.0
+
+reconciliation:
+  enabled: true
+  max_row_count_diff: 0
+  metric_checks:
+    - name: gross_merchandise_value
+      metric_column: total_amount
+      aggregation: sum
+      oltp_sql: "SELECT COALESCE(SUM(total_amount), 0)::float8 FROM public.orders"
+      olap_sql: "SELECT toFloat64(coalesce(sum(total_amount), 0)) FROM retail_mart.stg_orders"
+      max_abs_diff: 0.01

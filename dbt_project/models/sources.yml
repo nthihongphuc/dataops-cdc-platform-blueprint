@@ -1,0 +1,19 @@
+version: 2
+
+sources:
+  - name: retail_cdc
+    schema: retail_cdc
+    description: "Real-time Debezium CDC raw tables streamed via Redpanda into ClickHouse ReplacingMergeTree."
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: {count: 15, period: minute}
+      error_after: {count: 60, period: minute}
+    tables:
+      - name: raw_customers_cdc
+        description: "Raw CDC stream for public.customers"
+      - name: raw_products_cdc
+        description: "Raw CDC stream for public.products"
+      - name: raw_orders_cdc
+        description: "Raw CDC stream for public.orders"
+      - name: raw_order_items_cdc
+        description: "Raw CDC stream for public.order_items"

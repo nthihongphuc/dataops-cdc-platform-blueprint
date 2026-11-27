@@ -1,0 +1,108 @@
+version: 2
+
+models:
+  - name: stg_customers
+    description: "Deduplicated current-state customers excluding soft-deleted CDC tombstones."
+    columns:
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+      - name: customer_code
+        data_tests:
+          - not_null
+          - unique
+      - name: email
+        data_tests:
+          - not_null
+          - unique
+      - name: segment
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ["ENTERPRISE", "GROWTH", "STANDARD"]
+
+  - name: stg_products
+    description: "Deduplicated current-state products excluding soft-deleted CDC tombstones."
+    columns:
+      - name: product_id
+        data_tests:
+          - not_null
+          - unique
+      - name: sku
+        data_tests:
+          - not_null
+          - unique
+      - name: unit_price
+        data_tests:
+          - not_null
+
+  - name: stg_orders
+    description: "Deduplicated current-state orders reflecting live INSERT, UPDATE, and DELETE CDC events."
+    columns:
+      - name: order_id
+        data_tests:
+          - not_null
+          - unique
+      - name: customer_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_customers')
+              field: customer_id
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ["PENDING", "PAID", "SHIPPED", "DELIVERED", "CANCELLED"]
+      - name: total_amount
+        data_tests:
+          - not_null
+
+  - name: stg_order_items
+    description: "Deduplicated current-state order line items excluding soft-deleted CDC tombstones."
+    columns:
+      - name: order_item_id
+        data_tests:
+          - not_null
+          - unique
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_orders')
+              field: order_id
+      - name: product_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_products')
+              field: product_id
+
+  - name: mart_realtime_sales_hourly
+    description: "Hourly real-time sales KPIs grouped by order hour, status, and currency."
+    columns:
+      - name: order_hour
+        data_tests:
+          - not_null
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ["PENDING", "PAID", "SHIPPED", "DELIVERED", "CANCELLED"]
+      - name: gross_revenue
+        data_tests:
+          - not_null
+
+  - name: mart_customer_ltv
+    description: "Customer lifetime value and loyalty tier segmentation derived from real-time CDC state."
+    columns:
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+      - name: loyalty_tier
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ["BRONZE", "SILVER", "GOLD"]
